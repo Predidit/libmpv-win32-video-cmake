@@ -1,0 +1,452 @@
+diff --git a/configure b/configure
+index 5f1bceb..50ab4e2 100644
+--- a/configure
++++ b/configure
+@@ -222,6 +222,7 @@ External library support:
+                            needed for subtitles and ass filter [no]
+   --enable-libastcenc      enable ASTC image encoding/decoding via astc-encoder [no]
+   --enable-libbluray       enable BluRay reading using libbluray [no]
++  --enable-libbrotli       enable brotli decompression via libbrotlidec [no]
+   --enable-libbs2b         enable bs2b DSP library [no]
+   --enable-libcaca         enable textual display using libcaca [no]
+   --enable-libcdio         enable audio CD grabbing with libcdio [no]
+@@ -321,6 +322,7 @@ External library support:
+                            for dash and imf demuxing support [no]
+   --enable-libzimg         enable z.lib, needed for zscale filter [no]
+   --enable-libzmq          enable message passing via libzmq [no]
++  --enable-libzstd         enable zstd decompression via libzstd [no]
+   --enable-libzvbi         enable teletext support via libzvbi [no]
+   --enable-lv2             enable LV2 audio filtering [no]
+   --disable-lzma           disable lzma [autodetect]
+@@ -2069,6 +2071,7 @@ EXTERNAL_LIBRARY_LIST="
+     libaribcaption
+     libass
+     libbluray
++    libbrotli
+     libbs2b
+     libcaca
+     libcodec2
+@@ -2139,6 +2142,7 @@ EXTERNAL_LIBRARY_LIST="
+     libxml2
+     libzimg
+     libzmq
++    libzstd
+     libzvbi
+     lv2
+     mediacodec
+@@ -4075,11 +4079,11 @@ ftp_protocol_select="tcp_protocol"
+ gopher_protocol_select="tcp_protocol"
+ gophers_protocol_select="tls_protocol"
+ http_protocol_select="tcp_protocol"
+-http_protocol_suggest="zlib"
++http_protocol_suggest="zlib libbrotli libzstd"
+ httpproxy_protocol_select="tcp_protocol"
+-httpproxy_protocol_suggest="zlib"
++httpproxy_protocol_suggest="zlib libbrotli libzstd"
+ https_protocol_select="tls_protocol"
+-https_protocol_suggest="zlib"
++https_protocol_suggest="zlib libbrotli libzstd"
+ icecast_protocol_select="http_protocol"
+ mmsh_protocol_select="http_protocol"
+ mmst_protocol_select="network"
+@@ -4364,7 +4368,7 @@ avfilter_deps="avutil"
+ avfilter_suggest="libm stdatomic zlib"
+ avformat_deps="avcodec avutil"
+ avformat_select="golomb"
+-avformat_suggest="libm network zlib stdatomic"
++avformat_suggest="libm network zlib libbrotli libzstd stdatomic"
+ avutil_suggest="amf clock_gettime ffnvcodec gcrypt libm zlib libdrm libmfx opencl openssl user32 vaapi vulkan videotoolbox corefoundation corevideo coremedia bcrypt stdatomic"
+ swresample_deps="avutil"
+ swresample_suggest="libm libsoxr stdatomic"
+@@ -7298,6 +7302,8 @@ enabled lv2               && require_pkg_config lv2 lilv-0 "lilv/lilv.h" lilv_wo
+ enabled libiec61883       && require libiec61883 libiec61883/iec61883.h iec61883_cmp_connect -lraw1394 -lavc1394 -lrom1394 -liec61883
+ enabled libass            && require_pkg_config libass "libass >= 0.11.0" ass/ass.h ass_library_init
+ enabled libbluray         && require_pkg_config libbluray libbluray libbluray/bluray.h bd_open
++enabled libbrotli         && { check_pkg_config libbrotli libbrotlidec brotli/decode.h BrotliDecoderCreateInstance ||
++                               require libbrotli brotli/decode.h BrotliDecoderCreateInstance -lbrotlidec -lbrotlicommon; }
+ enabled libbs2b           && require_pkg_config libbs2b libbs2b bs2b.h bs2b_open
+ enabled libcaca           && require_pkg_config libcaca caca caca.h caca_create_canvas
+ enabled libcodec2         && require libcodec2 codec2/codec2.h codec2_create -lcodec2
+@@ -7489,6 +7495,8 @@ enabled libxeveb          && require_pkg_config libxeveb "xeveb >= 0.5.1" "xeve.
+ enabled libxvid           && require libxvid xvid.h xvid_global -lxvidcore
+ enabled libzimg           && require_pkg_config libzimg "zimg >= 2.7.0" zimg.h zimg_get_api_version
+ enabled libzmq            && require_pkg_config libzmq "libzmq >= 4.2.1" zmq.h zmq_ctx_new
++enabled libzstd           && { check_pkg_config libzstd libzstd zstd.h ZSTD_createDStream ||
++                               require libzstd zstd.h ZSTD_createDStream -lzstd; }
+ enabled libzvbi           && require_pkg_config libzvbi zvbi-0.2 libzvbi.h vbi_decoder_new &&
+                              { test_cpp_condition libzvbi.h "VBI_VERSION_MAJOR > 0 || VBI_VERSION_MINOR > 2 || VBI_VERSION_MINOR == 2 && VBI_VERSION_MICRO >= 28" ||
+                                enabled gpl || die "ERROR: libzvbi requires version 0.2.28 or --enable-gpl."; }
+diff --git a/libavformat/http.c b/libavformat/http.c
+index d4dde2b..4dca7a1 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -29,6 +29,12 @@
+ #if CONFIG_ZLIB
+ #include <zlib.h>
+ #endif /* CONFIG_ZLIB */
++#if CONFIG_LIBBROTLI
++#include <brotli/decode.h>
++#endif /* CONFIG_LIBBROTLI */
++#if CONFIG_LIBZSTD
++#include <zstd.h>
++#endif /* CONFIG_LIBZSTD */
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/avstring.h"
+@@ -68,6 +74,13 @@ typedef enum {
+     FINISH
+ }HandshakeState;
+ 
++typedef enum {
++    HTTP_COMPRESSION_NONE = 0,
++    HTTP_COMPRESSION_ZLIB,
++    HTTP_COMPRESSION_BROTLI,
++    HTTP_COMPRESSION_ZSTD,
++} HTTPCompression;
++
+ typedef struct HTTPContext {
+     const AVClass *class;
+     unsigned char buffer[BUFFER_SIZE], *buf_ptr, *buf_end;
+@@ -162,11 +175,24 @@ typedef struct HTTPContext {
+     uint64_t icy_data_read;
+     /* after how many bytes of read data a new metadata packet will be found */
+     uint64_t icy_metaint;
+-#if CONFIG_ZLIB
+     int compressed;
+-    z_stream inflate_stream;
++#if CONFIG_ZLIB || CONFIG_LIBBROTLI || CONFIG_LIBZSTD
+     uint8_t *inflate_buffer;
++#endif
++#if CONFIG_ZLIB
++    z_stream inflate_stream;
+ #endif /* CONFIG_ZLIB */
++#if CONFIG_LIBBROTLI
++    BrotliDecoderState *brotli_state;
++    const uint8_t *brotli_next_in;
++    size_t brotli_avail_in;
++#endif /* CONFIG_LIBBROTLI */
++#if CONFIG_LIBZSTD
++    ZSTD_DStream *zstd_dstream;
++    ZSTD_inBuffer zstd_in;
++    int zstd_in_frame;
++    int zstd_has_more_output;
++#endif /* CONFIG_LIBZSTD */
+     unsigned int retry_after;
+     int initial_requests; /* whether or not to limit requests to initial_request_size */
+ 
+@@ -454,6 +480,36 @@ static int is_end_of_resource(HTTPContext *s, int err, uint64_t off)
+ /* Return non zero if error. With end_is_eof, the caller reports the end of a
+  * resource of unknown size as EOF, and the 416 that marks it is retried only
+  * if reconnect_on_http_error lists 416 by number. */
++static void http_free_decompressor(HTTPContext *s)
++{
++#if CONFIG_ZLIB
++    inflateEnd(&s->inflate_stream);
++#endif
++#if CONFIG_LIBBROTLI
++    if (s->brotli_state) {
++        BrotliDecoderDestroyInstance(s->brotli_state);
++        s->brotli_state = NULL;
++    }
++    s->brotli_next_in = NULL;
++    s->brotli_avail_in = 0;
++#endif
++#if CONFIG_LIBZSTD
++    if (s->zstd_dstream) {
++        ZSTD_freeDStream(s->zstd_dstream);
++        s->zstd_dstream = NULL;
++    }
++    s->zstd_in.src = NULL;
++    s->zstd_in.size = 0;
++    s->zstd_in.pos = 0;
++    s->zstd_in_frame = 0;
++    s->zstd_has_more_output = 0;
++#endif
++#if CONFIG_ZLIB || CONFIG_LIBBROTLI || CONFIG_LIBZSTD
++    av_freep(&s->inflate_buffer);
++#endif
++    s->compressed = HTTP_COMPRESSION_NONE;
++}
++
+ static int http_open_cnx(URLContext *h, AVDictionary **options, int end_is_eof)
+ {
+     HTTPAuthType cur_auth_type, cur_proxy_auth_type;
+@@ -871,9 +927,7 @@ static int http_open(URLContext *h, const char *uri, int flags,
+     ret = http_open_cnx(h, options, 0);
+ bail_out:
+     if (ret < 0) {
+-#if CONFIG_ZLIB
+-        inflateEnd(&s->inflate_stream);
+-#endif
++        http_free_decompressor(s);
+         av_dict_free(&s->chained_options);
+         av_dict_free(&s->cookie_dict);
+         av_dict_free(&s->redirect_cache);
+@@ -1073,6 +1127,44 @@ static int parse_content_encoding(URLContext *h, const char *p)
+                "Compressed (%s) content, need zlib with gzip support\n", p);
+         return AVERROR(ENOSYS);
+ #endif /* CONFIG_ZLIB */
++    } else if (!av_strncasecmp(p, "br", 2) && (!p[2] || av_isspace(p[2]))) {
++#if CONFIG_LIBBROTLI
++        HTTPContext *s = h->priv_data;
++        if (s->brotli_state)
++            BrotliDecoderDestroyInstance(s->brotli_state);
++        s->brotli_state = BrotliDecoderCreateInstance(NULL, NULL, NULL);
++        if (!s->brotli_state)
++            return AVERROR(ENOMEM);
++        s->brotli_next_in = NULL;
++        s->brotli_avail_in = 0;
++        s->compressed = HTTP_COMPRESSION_BROTLI;
++#else
++        av_log(h, AV_LOG_WARNING, "Unknown content coding: %s\n", p);
++#endif /* CONFIG_LIBBROTLI */
++    } else if (!av_strncasecmp(p, "zstd", 4) && (!p[4] || av_isspace(p[4]))) {
++#if CONFIG_LIBZSTD
++        HTTPContext *s = h->priv_data;
++        size_t zret;
++        if (!s->zstd_dstream) {
++            s->zstd_dstream = ZSTD_createDStream();
++            if (!s->zstd_dstream)
++                return AVERROR(ENOMEM);
++        }
++        zret = ZSTD_initDStream(s->zstd_dstream);
++        if (ZSTD_isError(zret)) {
++            av_log(h, AV_LOG_WARNING, "Error during zstd initialisation: %s\n",
++                   ZSTD_getErrorName(zret));
++            return AVERROR(ENOSYS);
++        }
++        s->zstd_in.src = NULL;
++        s->zstd_in.size = 0;
++        s->zstd_in.pos = 0;
++        s->zstd_in_frame = 0;
++        s->zstd_has_more_output = 0;
++        s->compressed = HTTP_COMPRESSION_ZSTD;
++#else
++        av_log(h, AV_LOG_WARNING, "Unknown content coding: %s\n", p);
++#endif /* CONFIG_LIBZSTD */
+     } else if (!av_strncasecmp(p, "identity", 8)) {
+         // The normal, no-encoding case (although servers shouldn't include
+         // the header at all if this is the case).
+@@ -1576,6 +1668,9 @@ static int http_read_header(URLContext *h)
+     if (s->seekable == -1 && s->is_mediagateway && s->filesize == 2000000000)
+         h->is_streamed = 1; /* we can in fact _not_ seek */
+ 
++    if (s->compressed)
++        h->is_streamed = 1;
++
+     if (h->is_streamed)
+         s->initial_requests = 0; /* unable to use partial requests */
+ 
+@@ -1776,9 +1871,7 @@ static int http_connect(URLContext *h, const char *path, const char *local_path,
+     s->willclose        = !keep_alive;
+     s->end_chunked_post = 0;
+     s->end_header       = 0;
+-#if CONFIG_ZLIB
+-    s->compressed       = 0;
+-#endif
++    s->compressed       = HTTP_COMPRESSION_NONE;
+     if (post && !s->post_data && !send_expect_100) {
+         /* Pretend that it did work. We didn't read any header yet, since
+          * we've still to send the POST data, but the code calling this
+@@ -1927,12 +2020,104 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+     return len;
+ }
+ 
+-#if CONFIG_ZLIB
++#if CONFIG_ZLIB || CONFIG_LIBBROTLI || CONFIG_LIBZSTD
+ #define DECOMPRESS_BUF_SIZE (256 * 1024)
++#if CONFIG_LIBBROTLI || CONFIG_LIBZSTD
++static int http_buf_read_wire_compressed(URLContext *h)
++{
++    HTTPContext *s = h->priv_data;
++    int read = http_buf_read(h, s->inflate_buffer, DECOMPRESS_BUF_SIZE);
++    if (read == AVERROR(EAGAIN)) {
++        s->chunkend = 1;
++        return AVERROR_EOF;
++    }
++    return read == 0 ? AVERROR_EOF : read;
++}
++#endif
++#if CONFIG_LIBBROTLI
++static int http_buf_read_brotli(URLContext *h, uint8_t *buf, int size)
++{
++    HTTPContext *s = h->priv_data;
++    if (!s->brotli_state || BrotliDecoderIsFinished(s->brotli_state))
++        return AVERROR_EOF;
++    for (;;) {
++        size_t avail_out = size;
++        uint8_t *next_out = buf;
++        BrotliDecoderResult bres;
++        if (s->brotli_avail_in == 0 && !BrotliDecoderHasMoreOutput(s->brotli_state)) {
++            int read = http_buf_read_wire_compressed(h);
++            if (read == AVERROR_EOF) {
++                if (BrotliDecoderIsFinished(s->brotli_state))
++                    return AVERROR_EOF;
++                av_log(h, AV_LOG_WARNING, "Truncated brotli stream\n");
++                return AVERROR_INVALIDDATA;
++            }
++            if (read < 0)
++                return read;
++            s->brotli_next_in  = s->inflate_buffer;
++            s->brotli_avail_in = read;
++        }
++        bres = BrotliDecoderDecompressStream(s->brotli_state,
++                                             &s->brotli_avail_in, &s->brotli_next_in,
++                                             &avail_out, &next_out, NULL);
++        if (bres == BROTLI_DECODER_RESULT_ERROR) {
++            av_log(h, AV_LOG_WARNING, "brotli decode error: %s\n",
++                   BrotliDecoderErrorString(BrotliDecoderGetErrorCode(s->brotli_state)));
++            return AVERROR_INVALIDDATA;
++        }
++        if (size - avail_out > 0)
++            return (int)(size - avail_out);
++        if (bres == BROTLI_DECODER_RESULT_SUCCESS)
++            return AVERROR_EOF;
++    }
++}
++#endif /* CONFIG_LIBBROTLI */
++#if CONFIG_LIBZSTD
++static int http_buf_read_zstd(URLContext *h, uint8_t *buf, int size)
++{
++    HTTPContext *s = h->priv_data;
++    if (!s->zstd_dstream)
++        return AVERROR_EOF;
++    for (;;) {
++        ZSTD_outBuffer out = { buf, size, 0 };
++        size_t zret;
++        if (s->zstd_in.pos == s->zstd_in.size && !s->zstd_has_more_output) {
++            int read = http_buf_read_wire_compressed(h);
++            if (read == AVERROR_EOF) {
++                if (s->zstd_in_frame) {
++                    av_log(h, AV_LOG_WARNING, "Truncated zstd stream\n");
++                    return AVERROR_INVALIDDATA;
++                }
++                return AVERROR_EOF;
++            }
++            if (read < 0)
++                return read;
++            s->zstd_in.src  = s->inflate_buffer;
++            s->zstd_in.size = read;
++            s->zstd_in.pos  = 0;
++        }
++        zret = ZSTD_decompressStream(s->zstd_dstream, &out, &s->zstd_in);
++        if (ZSTD_isError(zret)) {
++            av_log(h, AV_LOG_WARNING, "zstd decode error: %s\n",
++                   ZSTD_getErrorName(zret));
++            return AVERROR_INVALIDDATA;
++        }
++        s->zstd_in_frame = (zret != 0);
++        s->zstd_has_more_output = (out.pos == out.size);
++        if (out.pos > 0)
++            return (int)out.pos;
++    }
++}
++#endif /* CONFIG_LIBZSTD */
+ static int http_buf_read_compressed(URLContext *h, uint8_t *buf, int size)
+ {
+     HTTPContext *s = h->priv_data;
++#if CONFIG_ZLIB
+     int ret;
++#endif
++
++    if (size <= 0)
++        return 0;
+ 
+     if (!s->inflate_buffer) {
+         s->inflate_buffer = av_malloc(DECOMPRESS_BUF_SIZE);
+@@ -1940,6 +2125,15 @@ static int http_buf_read_compressed(URLContext *h, uint8_t *buf, int size)
+             return AVERROR(ENOMEM);
+     }
+ 
++#if CONFIG_LIBBROTLI
++    if (s->compressed == HTTP_COMPRESSION_BROTLI)
++        return http_buf_read_brotli(h, buf, size);
++#endif
++#if CONFIG_LIBZSTD
++    if (s->compressed == HTTP_COMPRESSION_ZSTD)
++        return http_buf_read_zstd(h, buf, size);
++#endif
++#if CONFIG_ZLIB
+     if (s->inflate_stream.avail_in == 0) {
+         int read = http_buf_read(h, s->inflate_buffer, DECOMPRESS_BUF_SIZE);
+         if (read == AVERROR(EAGAIN)) {
+@@ -1961,8 +2155,11 @@ static int http_buf_read_compressed(URLContext *h, uint8_t *buf, int size)
+                ret, s->inflate_stream.msg);
+ 
+     return size - s->inflate_stream.avail_out;
+-}
++#else
++    return AVERROR(ENOSYS);
+ #endif /* CONFIG_ZLIB */
++}
++#endif /* CONFIG_ZLIB || CONFIG_LIBBROTLI || CONFIG_LIBZSTD */
+ 
+ /* Record the end of the resource if err is the 416 that marks it. */
+ static int http_end_of_resource(HTTPContext *s, int err)
+@@ -2005,10 +2202,10 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+                ? AVERROR(EIO) : AVERROR_EOF;
+     }
+ 
+-#if CONFIG_ZLIB
++#if CONFIG_ZLIB || CONFIG_LIBBROTLI || CONFIG_LIBZSTD
+     if (s->compressed)
+         return http_buf_read_compressed(h, buf, size);
+-#endif /* CONFIG_ZLIB */
++#endif /* CONFIG_ZLIB || CONFIG_LIBBROTLI || CONFIG_LIBZSTD */
+ 
+ retry:
+     read_ret = http_buf_read(h, buf, size);
+@@ -2218,10 +2415,7 @@ static int http_close(URLContext *h)
+     int ret = 0;
+     HTTPContext *s = h->priv_data;
+ 
+-#if CONFIG_ZLIB
+-    inflateEnd(&s->inflate_stream);
+-    av_freep(&s->inflate_buffer);
+-#endif /* CONFIG_ZLIB */
++    http_free_decompressor(s);
+ 
+     if (s->hd && !s->end_chunked_post)
+         /* Close the write direction by sending the end of chunked encoding. */
+@@ -2260,9 +2454,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+     uint64_t old_chunksize = s->chunksize;
+     int old_chunkend = s->chunkend;
+     int old_willclose = s->willclose;
+-#if CONFIG_ZLIB
+     int old_compressed = s->compressed;
+-#endif
+     int old_end_of_resource = s->end_of_resource;
+     uint8_t old_buf[BUFFER_SIZE];
+     int old_buf_size, ret;
+@@ -2270,8 +2462,8 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+     uint8_t discard[4096];
+ 
+     if (whence == AVSEEK_SIZE)
+-        return s->filesize == UINT64_MAX ? AVERROR(ENOSYS) : s->filesize;
+-    else if ((s->filesize == UINT64_MAX && whence == SEEK_END))
++        return (s->compressed || s->filesize == UINT64_MAX) ? AVERROR(ENOSYS) : s->filesize;
++    else if ((s->compressed || s->filesize == UINT64_MAX) && whence == SEEK_END)
+         return AVERROR(ENOSYS);
+ 
+     if (whence == SEEK_CUR)
+@@ -2359,9 +2551,7 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+             s->chunksize = old_chunksize;
+             s->chunkend  = old_chunkend;
+             s->willclose = old_willclose;
+-#if CONFIG_ZLIB
+             s->compressed = old_compressed;
+-#endif
+         }
+         s->off = old_off;
+         s->end_of_resource = old_end_of_resource;
+@@ -2450,9 +2640,7 @@ static int http_proxy_close(URLContext *h)
+     HTTPContext *s = h->priv_data;
+     if (s->hd)
+         ffurl_closep(&s->hd);
+-#if CONFIG_ZLIB
+-    inflateEnd(&s->inflate_stream);
+-#endif
++    http_free_decompressor(s);
+     av_dict_free(&s->cookie_dict);
+     av_freep(&s->new_location);
+     return 0;
